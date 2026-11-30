@@ -1,96 +1,99 @@
-# データ・メディア処理フロー
+# データの流れとメディア変換
 
-本ページでは、端末からのアップロード開始から `weaver` による非同期変換、アプリでの閲覧・シーク再生・ダウンロードまでの一連のフローを解説します。
+このページでは、写真や動画がアップロードされてから変換され、家族の画面に表示・再生されるまでの動きを説明します。
 
 ---
 
-## 1. エンドツーエンド処理シーケンス
+## 1. アップロードから閲覧までの流れ
 
-大容量ファイルを JSON API に載せず、**メタデータ登録 → ストリーム PUT → 完了確定** の 3 段階でアップロードします。変換ジョブの正本を PostgreSQL に置くことで、キュー専用の別基盤への二重書き込み問題を排除しています。
+大きな動画ファイルを API にそのまま埋め込まず、**①事前登録 → ②ファイル本体送信 → ③完了確定** の 3 ステップに分けてアップロードします。
 
 ```mermaid
 sequenceDiagram
   autonumber
-  actor User as 家族メンバー
-  participant ITO as ito (Expo)
-  participant HATA as hata (Fastify)
+  actor User as 家族
+  participant ITO as ito（アプリ）
+  participant HATA as hata（API）
   participant PG as PostgreSQL
-  participant ORIG as 原本 SSD (NFS)
-  participant WEAVER as weaver (Rust)
-  participant DERIVED as 変換済み Disk
+  participant ORIG as 原本 SSD
+  participant WEAVER as weaver（変換）
+  participant DERIVED as 閲覧用ディスク
 
-  User->>ITO: 写真 / 動画 / Live Photo を選択
-  ITO->>HATA: POST /v1/uploads（メタデータ・byteSize）
-  HATA->>PG: INSERT media (status = 'uploading')
-  HATA-->>ITO: mediaId, uploadUrl (, pairedVideoUploadUrl)
+  User->>ITO: 写真・動画・Live Photo を選択
+  ITO->>HATA: POST /v1/uploads（ファイル名・種別・サイズ）
+  HATA->>PG: レコード作成（状態: uploading）
+  HATA-->>ITO: mediaId と送信先 URL を返却
 
-  ITO->>HATA: PUT /v1/uploads/:id/content（バイナリストリーム）
-  HATA->>ORIG: 一時ファイルへストリーム書込・サイズ検証 → rename
+  ITO->>HATA: PUT /v1/uploads/:id/content（ファイル本体）
+  HATA->>ORIG: 一時ファイルへ書込 → サイズ確認 → 正式名へ変更
   HATA-->>ITO: 204 No Content
 
   opt Live Photo の場合
-    ITO->>HATA: PUT /v1/uploads/:id/paired-content
+    ITO->>HATA: PUT /v1/uploads/:id/paired-content（ペア動画）
     HATA->>ORIG: ペア動画を保存
     HATA-->>ITO: 204 No Content
   end
 
   ITO->>HATA: POST /v1/uploads/:id/complete
-  HATA->>ORIG: 実ファイルサイズを stat で照合
-  HATA->>PG: UPDATE media SET status = 'processing'
+  HATA->>ORIG: 保存済みファイルのサイズを再確認
+  HATA->>PG: 状態を processing（変換待ち）へ更新
   HATA-->>ITO: 204 No Content
 
-  loop 1 秒間隔ポーリング
-    WEAVER->>PG: SELECT ... WHERE status='processing' FOR UPDATE SKIP LOCKED
+  loop 1 秒ごとに変換待ちを確認
+    WEAVER->>PG: 未処理 1 件をロックして取得
   end
-  WEAVER->>ORIG: 原本を読み取り専用で参照
-  Note over WEAVER: /tmp/weaver-{id} で<br/>ImageMagick / FFmpeg 変換
-  WEAVER->>DERIVED: .writing へコピー → fsync → rename（全成果物）
-  WEAVER->>PG: UPDATE media SET status='ready', processed_key=... & COMMIT
+  WEAVER->>ORIG: 原本を読み取り
+  Note over WEAVER: 一時フォルダで画像・動画を変換
+  WEAVER->>DERIVED: 全成果物を安全に配置
+  WEAVER->>PG: 状態を ready に更新して確定
 
-  ITO->>HATA: GET /v1/media（カーソルベース一覧）
-  HATA-->>ITO: MediaDto（ready のみ 15 分有効の署名 URL を付与）
-  ITO->>HATA: GET /v1/files?token=...（Range: bytes=...）
-  HATA->>DERIVED: 該当バイト範囲のみストリーム読込
-  HATA-->>ITO: 206 Partial Content
+  ITO->>HATA: GET /v1/media（一覧取得）
+  HATA-->>ITO: ready の項目だけ 15 分有効の閲覧 URL を付与
+  ITO->>HATA: GET /v1/files?token=...（動画シーク時は範囲指定）
+  HATA->>DERIVED: 必要な範囲だけ読み出し
+  HATA-->>ITO: 画像 / 動画データを返却
 ```
 
 ---
 
-## 2. メディア状態遷移とリトライ設計
+## 2. メディアの状態変化
 
-DB の `media.status` は以下の 4 状態で厳密に管理されます。`hata` は **`ready` 以外のレコードに対して閲覧用 URL を一切発行しない**ため、変換途中のファイルや失敗時の途中成果物がクライアントへ露出することはありません。
+1 件ごとの進み具合は DB の `status`（4 状態）で管理します。  
+`hata` は **`ready` になったデータにだけ閲覧用 URL を発行する**ため、変換中の不完全なファイルや失敗時の途中ファイルがアプリに見えることはありません。
 
 ```mermaid
 stateDiagram-v2
-  [*] --> uploading: POST /v1/uploads
-  uploading --> processing: POST /v1/uploads/:id/complete<br/>（原本サイズ照合成功）
-  processing --> ready: 全変換＋全ファイル配置成功<br/>（トランザクション COMMIT）
-  processing --> processing: 変換エラー（試行 1〜2 回目）<br/>5 秒後に再試行予約
-  processing --> processing: ワーカー強制終了（SIGKILL）<br/>行ロック自動解放 → 再起動後再処理
-  processing --> failed: 変換エラー（3 回失敗到達）
-  ready --> processing: 運用 CLI（reprocess.js --apply）
-  failed --> processing: 原因解消後（reprocess.js --apply）
+  [*] --> uploading: アップロード開始
+  uploading --> processing: 送信完了（原本サイズ一致）
+  processing --> ready: 全ファイルの変換・配置が完了
+  processing --> processing: 失敗 1〜2 回目（5 秒後に再試行）
+  processing --> processing: ワーカー強制終了（再起動後に自動で再処理）
+  processing --> failed: 3 回連続で失敗
+  ready --> processing: 管理コマンドで再変換を実行
+  failed --> processing: 原因解消後に再変換を実行
 ```
 
 ---
 
-## 3. メディア変換仕様（`weaver`）
+## 3. 変換ルール（`weaver`）
 
-| 入力種別 | 閲覧用出力 | サムネイル | 主な変換オプション・狙い |
+スマホの機種による形式の違い（iPhone の HEIC や大きな 4K 動画など）を吸収し、どの端末からでもすぐ見られる形式へ揃えます。原本ファイルは一切変更しません。
+
+| 元の種類 | 閲覧用ファイル | サムネイル | 変換時のポイント |
 |---|---|---|---|
-| **写真**<br/>(HEIC / JPEG / PNG / WebP) | 長辺最大 2560px JPEG（品質 85） | 長辺最大 640px JPEG（品質 80） | ImageMagick + libheif で HEIC をデコード。`-auto-orient` で EXIF 回転補正、sRGB 変換、透過部は白背景化、`-strip` で不要メタデータ除去。アニメーション画像は先頭フレーム `[0]` を抽出。 |
-| **動画** | H.264 / AAC MP4 | 先頭フレーム JPEG（640×640 内） | `libx264` / `yuv420p` / `CRF 24` / `veryfast` / `AAC 128k`。偶数解像度補正（`trunc(iw/2)*2`）と **`-movflags +faststart`** により、動画再生・Range シーク開始を高速化。 |
-| **Live Photo** | 閲覧用 JPEG ＋ ペア動画 MP4 (`*.live.mp4`) | 静止画から生成した JPEG | 静止画とペア動画の両方が成功した場合のみ公開。変換後は Apple 固有メタデータに依存せず、`ito` 側で写真／動画の切替表示に対応。 |
+| **写真**<br/>(HEIC / JPEG / PNG / WebP) | 長辺 最大 2560px の JPEG（品質 85） | 長辺 最大 640px の JPEG（品質 80） | 縦横の向きを自動補正し、色空間を sRGB に統一。透過部分は白背景にし、不要なメタデータを削除。アニメーション画像は先頭フレームを使用。 |
+| **動画** | H.264 / AAC の MP4 | 先頭フレームの JPEG（640×640 以内） | 幅・高さを偶数に調整（再生互換性のため）。MP4 の再生情報を先頭へ寄せる設定（`+faststart`）を付け、途中からのシーク再生を速くする。 |
+| **Live Photo** | 静止画 JPEG ＋ ペア動画 MP4 | 静止画から作成した JPEG | 静止画とペア動画の両方が成功したときだけ公開。アプリ側では Apple 固有形式に依存せず、写真と動画をボタンで切り替えて見られるようにしている。 |
 
 ---
 
-## 4. 一覧取得と配信の最適化
+## 4. 一覧表示と動画再生を快適にする仕組み
 
-### カーソルベースページネーション
-- `GET /v1/media?cursor=<uuid>&limit=20` はオフセット方式ではなく、`(created_at DESC, id DESC)` のタプル比較によるカーソル方式を採用しています。
-- 複合インデックス `media_family_created_idx (family_id, created_at DESC, id DESC)` により、データ件数が増えても一定コストで次ページを取得でき、新規投稿による重複・抜け落ちを防ぎます。
-- カーソルに指定された ID も必ず `family_id` で絞り込み、他家族のレコードをアンカーにできないよう保護しています。
+### カーソル方式のページネーション（無限スクロール）
+- 「何ページ目」と件数で飛ばす方式ではなく、**最後に表示した項目の作成日時と ID** を基準に次を取得します。
+- 複合インデックス `(family_id, created_at DESC, id DESC)` を使うため、写真が増えても読み込みが遅くなりにくく、スクロール中に新しい写真が追加されても表示がズレません。
+- アプリ側では、変換待ち（`processing`）の写真がある間だけ 3 秒ごとにその項目だけを再確認し、変換が終わった瞬間に画面へ反映します。
 
-### HTTP Byte Range 配信（`206 Partial Content` / `416`）
-- 動画プレーヤーのシークや分割読み込みに対応するため、純粋関数 `parseByteRange` で単一バイトレンジ（`bytes=start-end` / `bytes=start-` / `bytes=-suffix`）を解析します。
-- 範囲外・逆転レンジには RFC 9110 に沿って `416 Range Not Satisfiable` + `Content-Range: bytes */{size}` を返し、複数レンジや `If-Range` 付きリクエストは安全側として全体配信にフォールバックします。
+### 動画の部分読み込み（HTTP Byte Range 配信）
+- 動画プレーヤーが「途中から再生したい」と範囲指定（`Range` ヘッダ）を送ってきた場合、必要なバイト範囲だけを `206 Partial Content` で返します。
+- 範囲外のリクエストには `416 Range Not Satisfiable` を返し、複数範囲の指定など対応外の形式は安全にファイル全体を返します。
